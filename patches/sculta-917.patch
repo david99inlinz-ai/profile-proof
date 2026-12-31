@@ -1,0 +1,400 @@
+diff --git a/crates/sculta-lang/src/pipe_expr.rs b/crates/sculta-lang/src/pipe_expr.rs
+--- a/crates/sculta-lang/src/pipe_expr.rs
++++ b/crates/sculta-lang/src/pipe_expr.rs
+@@ -32,7 +32,7 @@
+ /// The items of a list, or the value itself when it is not one.
+ fn into_items(val: Val) -> Result<Vec<Val>, Val> {
+     match val {
+-        Val::List(items) => Ok(items),
++        Val::List(items) => Ok(items.items),
+         Val::Num3(xyz) => Ok(xyz.map(Val::Num).into()),
+         other => Err(other),
+     }
+@@ -132,7 +132,7 @@
+         ));
+     }
+     left.extend(right);
+-    Ok(Val::List(left))
++    Ok(Val::List(left.into()))
+ }
+ 
+ /// Actionable error for statement-level `if cond:` pointing to conditional expressions and filters.
+diff --git a/crates/sculta-lang/src/pipeline.rs b/crates/sculta-lang/src/pipeline.rs
+--- a/crates/sculta-lang/src/pipeline.rs
++++ b/crates/sculta-lang/src/pipeline.rs
+@@ -422,6 +422,36 @@
+ }
+ 
+ #[derive(Debug, Clone)]
++pub(crate) struct ListValue {
++    pub(crate) items: Vec<Val>,
++    faceted: bool,
++}
++
++impl std::ops::Deref for ListValue {
++    type Target = Vec<Val>;
++    fn deref(&self) -> &Self::Target { &self.items }
++}
++impl std::ops::DerefMut for ListValue {
++    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.items }
++}
++impl IntoIterator for ListValue {
++    type Item = Val;
++    type IntoIter = std::vec::IntoIter<Val>;
++    fn into_iter(self) -> Self::IntoIter { self.items.into_iter() }
++}
++impl<'a> IntoIterator for &'a ListValue {
++    type Item = &'a Val;
++    type IntoIter = std::slice::Iter<'a, Val>;
++    fn into_iter(self) -> Self::IntoIter { self.items.iter() }
++}
++impl From<Vec<Val>> for ListValue {
++    fn from(items: Vec<Val>) -> Self { Self { items, faceted: false } }
++}
++impl FromIterator<Val> for ListValue {
++    fn from_iter<I: IntoIterator<Item=Val>>(iter: I) -> Self { Vec::from_iter(iter).into() }
++}
++
++#[derive(Debug, Clone)]
+ pub(crate) enum Val {
+     Num(f64),
+     /// Inline numeric 3-tuple `(x, y, z)` / `(r, g, b)` stored inside the existing 32-byte `Val`
+@@ -431,7 +461,7 @@
+     Str(String),
+     /// A selector is string-like, but numeric errors should distinguish x from "x".
+     BareAxis(String),
+-    List(Vec<Val>),
++    List(ListValue),
+     /// Shared with the scene part and the variable it came from, so reading a part into a
+     /// boolean costs no copy of its mesh.
+     Mesh(Arc<PolyMesh>),
+@@ -451,7 +481,7 @@
+             Val::Str(_) => 3,
+             Val::BareAxis(_) => 4,
+             Val::Num3(xyz) => list(xyz.len()),
+-            Val::List(items) => list(items.len()),
++            Val::List(items) => list(items.len()) | if items.faceted { 1 << 7 } else { 0 },
+             Val::Mesh(_) => 6,
+             Val::Lambda(_) => 7,
+         });
+@@ -591,6 +621,10 @@
+             _ => Err(format!("{ctx}: expected list of (a, b) pairs")),
+         }
+     }
++    fn faceted_profile(&self) -> bool {
++        matches!(self, Val::List(items) if items.faceted)
++    }
++
+     fn as_region_2d(&self, ctx: &str) -> Result<Vec<Vec<(f64, f64)>>, String> {
+         match self {
+             Val::List(items) if items.is_empty() => Ok(Vec::new()),
+@@ -1827,9 +1861,9 @@
+         pts.into_iter()
+             .map(|p| {
+                 if is_2d {
+-                    Val::List(vec![Val::Num(p.x), Val::Num(p.y)])
++                    Val::List(vec![Val::Num(p.x), Val::Num(p.y)].into())
+                 } else {
+-                    Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])
++                    Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)].into())
+                 }
+             })
+             .collect(),
+@@ -2029,7 +2063,7 @@
+ fn loop_2d_to_val(pts: Vec<(f64, f64)>) -> Val {
+     Val::List(
+         pts.into_iter()
+-            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
++            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)].into()))
+             .collect(),
+     )
+ }
+@@ -2111,11 +2145,11 @@
+         }
+         (Val::Num3(a), Val::List(b)) => {
+             let av = [Val::Num(a[0]), Val::Num(a[1]), Val::Num(a[2])];
+-            eval_comparison(op, &Val::List(av.to_vec()), &Val::List(b.clone()), ctx)
++            eval_comparison(op, &Val::List(av.to_vec().into()), &Val::List(b.clone()), ctx)
+         }
+         (Val::List(a), Val::Num3(b)) => {
+             let bv = [Val::Num(b[0]), Val::Num(b[1]), Val::Num(b[2])];
+-            eval_comparison(op, &Val::List(a.clone()), &Val::List(bv.to_vec()), ctx)
++            eval_comparison(op, &Val::List(a.clone()), &Val::List(bv.to_vec().into()), ctx)
+         }
+         (Val::List(a), Val::List(b)) => {
+             let eq = if a.len() != b.len() {
+@@ -3188,18 +3222,18 @@
+             }
+             lhs = match (&op, lhs, rhs) {
+                 (Tok::Plus, Val::List(xs), Val::List(ys)) => {
+-                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
++                    pipe_expr::join_lists(xs.items, ys.items, MAX_BATCH_POINTS, &ctx)?
+                 }
+                 (Tok::Plus, Val::Num3([a, b, c]), Val::List(ys)) => {
+                     let xs = vec![Val::Num(a), Val::Num(b), Val::Num(c)];
+-                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
++                    pipe_expr::join_lists(xs, ys.items, MAX_BATCH_POINTS, &ctx)?
+                 }
+                 (Tok::Plus, Val::List(xs), Val::Num3([a, b, c])) => {
+                     let ys = vec![Val::Num(a), Val::Num(b), Val::Num(c)];
+-                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
++                    pipe_expr::join_lists(xs.items, ys, MAX_BATCH_POINTS, &ctx)?
+                 }
+                 (Tok::Plus, Val::Num3([a, b, c]), Val::Num3([d, e, f])) => {
+-                    Val::List(vec![Val::Num(a), Val::Num(b), Val::Num(c), Val::Num(d), Val::Num(e), Val::Num(f)])
++                    Val::List(vec![Val::Num(a), Val::Num(b), Val::Num(c), Val::Num(d), Val::Num(e), Val::Num(f)].into())
+                 }
+                 (Tok::Plus, Val::List(_) | Val::Num3(_), _)
+                 | (Tok::Plus, _, Val::List(_) | Val::Num3(_)) => {
+@@ -3385,21 +3419,21 @@
+                 }
+                 if matches!(self.peek(), Tok::RParen) {
+                     self.advance();
+-                    return Ok(Val::List(Vec::new()));
++                    return Ok(Val::List(Vec::new().into()));
+                 }
+                 let first = self.parse_arg_expr()?;
+                 if matches!(self.peek(), Tok::Comma) {
+                     self.advance();
+                     if matches!(self.peek(), Tok::RParen) {
+                         self.advance();
+-                        return Ok(Val::List(vec![first]));
++                        return Ok(Val::List(vec![first].into()));
+                     }
+                     let second = self.parse_arg_expr()?;
+                     if matches!(self.peek(), Tok::Comma) {
+                         self.advance();
+                         if matches!(self.peek(), Tok::RParen) {
+                             self.advance();
+-                            return Ok(Val::List(vec![first, second]));
++                            return Ok(Val::List(vec![first, second].into()));
+                         }
+                         let third = self.parse_arg_expr()?;
+                         if matches!(self.peek(), Tok::RParen) {
+@@ -3407,7 +3441,7 @@
+                             if let (Val::Num(a), Val::Num(b), Val::Num(c)) = (&first, &second, &third) {
+                                 return Ok(Val::Num3([*a, *b, *c]));
+                             }
+-                            return Ok(Val::List(vec![first, second, third]));
++                            return Ok(Val::List(vec![first, second, third].into()));
+                         }
+                         let mut items = Vec::with_capacity(4);
+                         items.push(first);
+@@ -3421,10 +3455,10 @@
+                             items.push(self.parse_arg_expr()?);
+                         }
+                         self.expect(&Tok::RParen)?;
+-                        return Ok(Val::List(items));
++                        return Ok(Val::List(items.into()));
+                     }
+                     self.expect(&Tok::RParen)?;
+-                    Ok(Val::List(vec![first, second]))
++                    Ok(Val::List(vec![first, second].into()))
+                 } else {
+                     self.expect(&Tok::RParen)?;
+                     Ok(first)
+@@ -3444,7 +3478,7 @@
+                     }
+                 }
+                 self.expect(&Tok::RBracket)?;
+-                Ok(Val::List(items))
++                Ok(Val::List(items.into()))
+             }
+             Tok::Ident(id) => {
+                 // Single-parameter inline lambda `p -> expr` (#167).
+@@ -3837,7 +3871,7 @@
+         let eval_res = eval_clauses(self, &clauses, 0, body_start, for_pos, &ctx, &mut out);
+         self.pos = after_bracket;
+         eval_res?;
+-        Ok(Val::List(out))
++        Ok(Val::List(out.into()))
+     }
+ 
+     /// The loop names between `for` and `in`, and whether each element is unpacked into them.
+@@ -4448,7 +4482,7 @@
+                         })
+                         .collect::<Result<Vec<_>, String>>()?
+                 };
+-                return Ok(Val::List(items));
++                return Ok(Val::List(items.into()));
+             }
+             "rev" => {
+                 let v = kw.get_any(&["xs", "list"]).or(pos.first())
+@@ -4478,7 +4512,7 @@
+                         _ => return Err(format!("{ctx}: concat() expects list arguments")),
+                     }
+                 }
+-                return Ok(Val::List(out));
++                return Ok(Val::List(out.into()));
+             }
+             "pow" => {
+                 let base = get_num(0, "base", None)?;
+@@ -4539,7 +4573,7 @@
+                 .map_err(|e| format!("{ctx}: {e}"))?;
+                 return Ok(Val::List(
+                     pts.into_iter()
+-                        .map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]))
++                        .map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)].into()))
+                         .collect(),
+                 ));
+             }
+@@ -4707,7 +4741,7 @@
+                             areas.push(Val::Num(rep.area));
+                             self.scene.push_section(part_name, rep);
+                         }
+-                        return Ok(Val::List(areas));
++                        return Ok(Val::List(areas.into()));
+                     }
+                     _ => {
+                         let z = get_num(1, "z", Some(0.0))?;
+@@ -4726,7 +4760,7 @@
+                     has_kw,
+                     MAX_COMP_ITERS,
+                     &ctx,
+-                )?));
++                )?.into()));
+             }
+             "features" | "facts" => {
+                 let (val, part_name) = if let Some(v) = pos.first() {
+@@ -5242,9 +5276,9 @@
+                             Val::Str(c.to_string())
+                         })
+                         .collect();
+-                    rows.push(Val::List(cells));
+-                }
+-                return Ok(Val::List(rows));
++                    rows.push(Val::List(cells.into()));
++                }
++                return Ok(Val::List(rows.into()));
+             }
+             "load_json" => {
+                 let path = kw
+@@ -6541,7 +6575,7 @@
+                             let rep = sculta_core::spatial::section_z(&m, z);
+                             vals.push(Val::Num(extract(&rep)));
+                         }
+-                        Ok(Val::List(vals))
++                        Ok(Val::List(vals.into()))
+                     }
+                     _ => {
+                         let z = get_num(1, "z", Some(0.0))?;
+@@ -6659,7 +6693,11 @@
+             }
+         }
+         .map_err(|e| format!("{ctx}: {e}"))?;
+-        Ok(loop_2d_to_val(pts))
++        let mut value = loop_2d_to_val(pts);
++        if let Val::List(items) = &mut value {
++            items.faceted = name == "regpoly2d" || (matches!(name, "rect2d" | "rrect") && items.len() == 4);
++        }
++        Ok(value)
+     }
+ 
+     #[inline(never)]
+@@ -6781,7 +6819,11 @@
+                 };
+                 let loops = sculta_core::sketch2d::boolean_2d(&region_a, &region_b, op)
+                     .map_err(|e| format!("{ctx}: {e}"))?;
+-                Ok(region_2d_to_val(loops))
++                let mut value = region_2d_to_val(loops);
++                if input.faceted_profile() && other_val.faceted_profile() {
++                    if let Val::List(items) = &mut value { items.faceted = true; }
++                }
++                Ok(value)
+             }
+             "extrude2d" => {
+                 let (plane, d0, d1) = parse_extrude2d_plane_and_bounds(&pos, 0, &kw, &ctx)?;
+@@ -6814,6 +6856,9 @@
+                     sculta_core::sketch2d::extrude_region_2d(&loops, d0, d1, op_id)
+                         .map_err(|e| format!("{ctx}: {e}"))?
+                 };
++                if input.faceted_profile() && !kw.contains_key("holes") {
++                    retain_planar_walls(&mut mesh);
++                }
+                 sculta_core::curves::orient_extrude_2d_plane(&mut mesh, plane);
+                 if let Some(rot) = kw.get_any(&["rot", "rotate"]) {
+                     let rv = rot.as_vec3(&ctx)?;
+@@ -6834,7 +6879,7 @@
+     fn mesh_or_union(&mut self, v: Val, ctx: &str) -> Result<Arc<PolyMesh>, String> {
+         match v {
+             Val::List(items) => {
+-                let mut meshes = mesh_list(items, ctx)?;
++                let mut meshes = mesh_list(items.items, ctx)?;
+                 let first = meshes.remove(0);
+                 if meshes.is_empty() {
+                     return Ok(Arc::new(first));
+@@ -7061,7 +7106,7 @@
+         // A list operand stands for its union: add/cut take every mesh as a tool;
+         // intersect keeps what lies inside any of them.
+         let mut others: Vec<PolyMesh> = match operand {
+-            Val::List(items) => mesh_list(items.clone(), &ctx)?,
++            Val::List(items) => mesh_list(items.to_vec(), &ctx)?,
+             v => vec![v.as_mesh(&ctx)?],
+         };
+         if kind == BoolOp::Intersect && others.len() > 1 {
+@@ -8394,8 +8439,8 @@
+                             let vi = mesh.faces[fi].verts[ci];
+                             let p = mesh.verts[vi];
+                             let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
+-                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
+-                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
++                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)].into());
++                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)].into());
+                             let res = self.eval_lambda(&lam, &[p_val, n_val], line)?;
+                             let (u, v) = res.as_vec2(&ctx)?;
+                             if !u.is_finite() || !v.is_finite() {
+@@ -8522,8 +8567,8 @@
+                             let vi = mesh.faces[fi].verts[ci];
+                             let p = mesh.verts[vi];
+                             let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
+-                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
+-                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
++                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)].into());
++                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)].into());
+                             let res = self.eval_lambda(&lam, &[p_val, n_val], line)?;
+                             let mut c = res.as_rgba(&ctx)?;
+                             for ch in &mut c {
+@@ -9121,8 +9166,24 @@
+         sculta_core::sketch2d::extrude_region_2d(&loops, d0, d1, op_id)
+             .map_err(|e| format!("{ctx}: {e}"))?
+     };
++    if prof_val.faceted_profile() && !kw.contains_key("holes") {
++        retain_planar_walls(&mut mesh);
++    }
+     sculta_core::curves::orient_extrude_2d_plane(&mut mesh, plane);
+     Ok(mesh)
++}
++
++fn retain_planar_walls(mesh: &mut PolyMesh) {
++    use sculta_core::analytic::{AnalyticSurface, SurfaceRef};
++    for index in 0..mesh.faces.len() {
++        let face = &mesh.faces[index];
++        if face.surface.is_some_and(|surface| matches!(mesh.surfaces[surface.id as usize], AnalyticSurface::Cylinder { .. })) {
++            let point = mesh.verts[face.verts[0]];
++            let normal = mesh.face_normal(index);
++            let plane = mesh.add_surface(AnalyticSurface::plane(point, normal));
++            mesh.faces[index].surface = Some(SurfaceRef::new(plane, true));
++        }
++    }
+ }
+ 
+ #[inline(never)]
+@@ -9261,14 +9322,14 @@
+             for item in arr {
+                 out.push(json_to_val(item, ctx)?);
+             }
+-            Ok(Val::List(out))
++            Ok(Val::List(out.into()))
+         }
+         serde_json::Value::Object(map) => {
+             let mut out = Vec::with_capacity(map.len());
+             for (k, val) in map {
+-                out.push(Val::List(vec![Val::Str(k.clone()), json_to_val(val, ctx)?]));
+-            }
+-            Ok(Val::List(out))
++                out.push(Val::List(vec![Val::Str(k.clone()), json_to_val(val, ctx)?].into()));
++            }
++            Ok(Val::List(out.into()))
+         }
+     }
+ }
